@@ -1,0 +1,40 @@
+-- View definitions for the consumption layer
+
+-- =============================================================================
+-- TOP CUSTOMERS (real-time view over dynamic table)
+-- =============================================================================
+
+DEFINE VIEW {{db}}.ANALYTICS.TOP_CUSTOMERS
+AS
+SELECT
+    CUSTOMER_ID,
+    CUSTOMER_NAME,
+    CUSTOMER_EMAIL,
+    COUNT(ORDER_ID) AS TOTAL_ORDERS,
+    SUM(TOTAL_AMOUNT) AS LIFETIME_VALUE,
+    AVG(TOTAL_AMOUNT) AS AVG_ORDER_VALUE,
+    MIN(ORDER_DATE) AS FIRST_ORDER_DATE,
+    MAX(ORDER_DATE) AS LAST_ORDER_DATE,
+    DATEDIFF('day', MIN(ORDER_DATE), MAX(ORDER_DATE)) AS CUSTOMER_TENURE_DAYS
+FROM {{db}}.ANALYTICS.ORDER_SUMMARY
+GROUP BY CUSTOMER_ID, CUSTOMER_NAME, CUSTOMER_EMAIL
+HAVING TOTAL_ORDERS >= 2
+ORDER BY LIFETIME_VALUE DESC;
+
+-- =============================================================================
+-- REVENUE DASHBOARD (weekly rollup for BI tools)
+-- =============================================================================
+
+DEFINE VIEW {{db}}.ANALYTICS.REVENUE_DASHBOARD
+AS
+SELECT
+    DATE_TRUNC('WEEK', ORDER_DATE) AS WEEK_START,
+    CATEGORY,
+    SUM(REVENUE) AS WEEKLY_REVENUE,
+    SUM(ORDER_COUNT) AS WEEKLY_ORDERS,
+    SUM(UNIQUE_CUSTOMERS) AS WEEKLY_CUSTOMERS,
+    SUM(UNITS_SOLD) AS WEEKLY_UNITS,
+    SUM(TOTAL_DISCOUNTS) AS WEEKLY_DISCOUNTS,
+    ROUND(SUM(TOTAL_DISCOUNTS) / NULLIF(SUM(REVENUE), 0) * 100, 2) AS DISCOUNT_RATE_PCT
+FROM {{db}}.ANALYTICS.DAILY_REVENUE
+GROUP BY DATE_TRUNC('WEEK', ORDER_DATE), CATEGORY;

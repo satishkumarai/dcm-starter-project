@@ -1,0 +1,14 @@
+# .gitignore for DCM projects
+out/
+*.plan
+.snow/
+__pycache__/
+.env
+
+# macOS
+.DS_Store
+**/.DS_Store
+
+# macOS
+.DS_Store
+**/.DS_Store

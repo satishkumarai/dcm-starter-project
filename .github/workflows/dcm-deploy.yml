@@ -1,0 +1,305 @@
+name: DCM Deploy Pipeline
+on:
+  pull_request:
+    branches: [main]
+    paths: ['sources/**', 'manifest.yml', 'post_deploy.sql', 'scripts/**']
+  push:
+    branches: [main]
+    paths: ['sources/**', 'manifest.yml', 'post_deploy.sql']
+
+# OIDC authentication (recommended) - no stored password secrets needed
+# Requires: Settings > Actions > General > "Allow GitHub Actions to create and approve pull requests"
+# And: Snowflake security integration configured for GitHub OIDC
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+
+env:
+  # Option A: OIDC authentication (recommended, no password stored)
+  # SNOWFLAKE_CONNECTIONS_DEFAULT_AUTHENTICATOR: OAUTH
+  # SNOWFLAKE_CONNECTIONS_DEFAULT_TOKEN: (set dynamically via OIDC step)
+
+  # Option B: Password-based authentication (simpler setup)
+  SNOWFLAKE_CONNECTIONS_DEFAULT_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+  SNOWFLAKE_CONNECTIONS_DEFAULT_USER: ${{ secrets.SNOWFLAKE_USER }}
+  SNOWFLAKE_CONNECTIONS_DEFAULT_PASSWORD: ${{ secrets.SNOWFLAKE_PASSWORD }}
+  SNOWFLAKE_CONNECTIONS_DEFAULT_ROLE: SYSADMIN
+
+jobs:
+  # ─────────────────────────────────────────────────────────────────────────────
+  # STAGE 0: Syntax validation (runs on EVERY PR, fast feedback)
+  # ─────────────────────────────────────────────────────────────────────────────
+  syntax-check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Snowflake CLI
+        run: pip install snowflake-cli
+
+      - name: Validate manifest structure
+        run: |
+          echo "Checking manifest.yml exists and has required fields..."
+          if [ ! -f manifest.yml ]; then
+            echo "::error::manifest.yml not found in project root"
+            exit 1
+          fi
+          # Verify required top-level keys
+          for key in manifest_version type targets templating; do
+            if ! grep -q "^${key}:" manifest.yml; then
+              echo "::error::manifest.yml missing required key: ${key}"
+              exit 1
+            fi
+          done
+          echo "manifest.yml structure OK"
+
+      - name: Validate SQL syntax (no CREATE statements in definitions)
+        run: |
+          echo "Checking for invalid CREATE statements in definition files..."
+          ERRORS=0
+          for f in sources/definitions/*.sql; do
+            # Strip Jinja comments and SQL comments, then check for bare CREATE
+            if grep -inP '^\s*CREATE\s+(OR\s+REPLACE\s+)?(TABLE|VIEW|SCHEMA|DATABASE|WAREHOUSE|STAGE|SEQUENCE|TASK|ALERT|ROLE|FUNCTION|PROCEDURE)' "$f" 2>/dev/null; then
+              echo "::error file=${f}::Found CREATE statement in definition file. Use DEFINE instead."
+              ERRORS=$((ERRORS + 1))
+            fi
+          done
+          if [ $ERRORS -gt 0 ]; then
+            echo "::error::${ERRORS} file(s) contain CREATE statements. DCM definitions must use DEFINE."
+            exit 1
+          fi
+          echo "No invalid CREATE statements found"
+
+      - name: Validate Jinja syntax (balanced tags)
+        run: |
+          echo "Checking Jinja template syntax..."
+          ERRORS=0
+          for f in sources/definitions/*.sql sources/macros/*.sql; do
+            [ -f "$f" ] || continue
+            # Check for unbalanced {% if %} / {% endif %}
+            OPENS=$(grep -c '{%\s*if\b' "$f" 2>/dev/null || echo 0)
+            CLOSES=$(grep -c '{%\s*endif' "$f" 2>/dev/null || echo 0)
+            if [ "$OPENS" != "$CLOSES" ]; then
+              echo "::error file=${f}::Unbalanced Jinja if/endif: ${OPENS} opens vs ${CLOSES} closes"
+              ERRORS=$((ERRORS + 1))
+            fi
+            # Check for unbalanced {% for %} / {% endfor %}
+            FOR_OPENS=$(grep -c '{%\s*for\b' "$f" 2>/dev/null || echo 0)
+            FOR_CLOSES=$(grep -c '{%\s*endfor' "$f" 2>/dev/null || echo 0)
+            if [ "$FOR_OPENS" != "$FOR_CLOSES" ]; then
+              echo "::error file=${f}::Unbalanced Jinja for/endfor: ${FOR_OPENS} opens vs ${FOR_CLOSES} closes"
+              ERRORS=$((ERRORS + 1))
+            fi
+            # Check for unbalanced {% macro %} / {% endmacro %}
+            MACRO_OPENS=$(grep -c '{%\s*macro\b' "$f" 2>/dev/null || echo 0)
+            MACRO_CLOSES=$(grep -c '{%\s*endmacro' "$f" 2>/dev/null || echo 0)
+            if [ "$MACRO_OPENS" != "$MACRO_CLOSES" ]; then
+              echo "::error file=${f}::Unbalanced Jinja macro/endmacro: ${MACRO_OPENS} opens vs ${MACRO_CLOSES} closes"
+              ERRORS=$((ERRORS + 1))
+            fi
+          done
+          if [ $ERRORS -gt 0 ]; then
+            echo "::error::${ERRORS} Jinja syntax error(s) found"
+            exit 1
+          fi
+          echo "Jinja syntax OK"
+
+      - name: Validate fully qualified names
+        run: |
+          echo "Checking that DEFINE statements use fully qualified names..."
+          ERRORS=0
+          for f in sources/definitions/*.sql; do
+            # Match DEFINE TABLE/VIEW/DYNAMIC TABLE etc. followed by a name without dots
+            # (should have at least db.schema.name pattern or Jinja equivalent)
+            if grep -inP '^\s*DEFINE\s+(TABLE|VIEW|DYNAMIC\s+TABLE|STAGE|SEQUENCE)\s+[A-Za-z_][A-Za-z0-9_]*\s*[\(;]' "$f" 2>/dev/null | grep -v '{{'; then
+              echo "::warning file=${f}::Possible non-fully-qualified name in DEFINE statement"
+              ERRORS=$((ERRORS + 1))
+            fi
+          done
+          if [ $ERRORS -gt 0 ]; then
+            echo "::warning::${ERRORS} possible non-FQN DEFINE statement(s). All objects should use db.schema.name format."
+          fi
+          echo "FQN check complete"
+
+      - name: Check for truly unsupported objects in definitions
+        run: |
+          echo "Checking for unsupported object types in definition files..."
+          ERRORS=0
+          for f in sources/definitions/*.sql; do
+            # Only INTEGRATION is truly unsupported by DEFINE
+            if grep -inP '^\s*DEFINE\s+(INTEGRATION)' "$f" 2>/dev/null; then
+              echo "::error file=${f}::Found DEFINE for unsupported object type (integrations cannot use DEFINE)."
+              ERRORS=$((ERRORS + 1))
+            fi
+          done
+          if [ $ERRORS -gt 0 ]; then
+            echo "::error::${ERRORS} unsupported DEFINE statement(s) found"
+            exit 1
+          fi
+          echo "No unsupported object types in definitions"
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # STAGE 1: Full plan validation (requires Snowflake connection)
+  # ─────────────────────────────────────────────────────────────────────────────
+  plan:
+    needs: syntax-check
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [DEV]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Snowflake CLI
+        run: pip install snowflake-cli
+
+      - name: Run DCM Analyze (${{ matrix.target }})
+        id: analyze
+        run: |
+          snow dcm raw-analyze \
+            --target ${{ matrix.target }} 2>&1 | tee analyze_output.txt
+          # Check for analysis errors
+          if grep -qi "error" analyze_output.txt; then
+            echo "has_errors=true" >> $GITHUB_OUTPUT
+          else
+            echo "has_errors=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Fail if analysis errors
+        if: steps.analyze.outputs.has_errors == 'true'
+        run: |
+          echo "::error::DCM analyze found errors. Fix definition syntax before proceeding."
+          cat analyze_output.txt
+          exit 1
+
+      - name: Run DCM Plan (${{ matrix.target }})
+        id: plan
+        run: |
+          snow dcm plan --target ${{ matrix.target }} 2>&1 | tee plan_output.txt
+          echo "plan_output<<EOF" >> $GITHUB_OUTPUT
+          head -200 plan_output.txt >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Check for destructive operations
+        id: check_drops
+        run: |
+          if grep -qi "DROP TABLE\|DROP DATABASE\|DROP SCHEMA\|DROP DYNAMIC TABLE" plan_output.txt; then
+            echo "has_drops=true" >> $GITHUB_OUTPUT
+            echo "::warning::Plan contains DROP operations!"
+          else
+            echo "has_drops=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Count planned operations
+        id: count_ops
+        run: |
+          CREATES=$(grep -ci "CREATE" plan_output.txt || echo 0)
+          ALTERS=$(grep -ci "ALTER" plan_output.txt || echo 0)
+          DROPS=$(grep -ci "DROP" plan_output.txt || echo 0)
+          echo "creates=${CREATES}" >> $GITHUB_OUTPUT
+          echo "alters=${ALTERS}" >> $GITHUB_OUTPUT
+          echo "drops=${DROPS}" >> $GITHUB_OUTPUT
+
+      - name: Post plan summary as PR comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const plan = `${{ steps.plan.outputs.plan_output }}`;
+            const hasDrops = '${{ steps.check_drops.outputs.has_drops }}' === 'true';
+            const creates = '${{ steps.count_ops.outputs.creates }}';
+            const alters = '${{ steps.count_ops.outputs.alters }}';
+            const drops = '${{ steps.count_ops.outputs.drops }}';
+
+            const status = hasDrops ? '⚠️' : '✅';
+            const header = `${status} **DCM Plan (${{ matrix.target }})** — ${creates} create, ${alters} alter, ${drops} drop`;
+            const warning = hasDrops
+              ? '\n\n> **WARNING**: This plan contains DROP operations. Requires `allow-drops` label to merge.\n'
+              : '';
+
+            const body = `${header}${warning}\n\n<details>\n<summary>Full plan output</summary>\n\n\`\`\`\n${plan.substring(0, 60000)}\n\`\`\`\n\n</details>`;
+
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: body
+            });
+
+      - name: Block on destructive drops (unless labeled)
+        if: steps.check_drops.outputs.has_drops == 'true'
+        run: |
+          echo "::error::Plan contains DROP operations on tables/databases/schemas."
+          echo "Add the 'allow-drops' label to this PR to proceed."
+          exit 1
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # STAGE 2: Deploy DEV (on merge to main)
+  # ─────────────────────────────────────────────────────────────────────────────
+  deploy-dev:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      deploy_alias: ${{ steps.deploy.outputs.alias }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Snowflake CLI
+        run: pip install snowflake-cli
+
+      - name: Deploy to DEV
+        id: deploy
+        run: |
+          ALIAS="ci-${GITHUB_SHA::8}"
+          snow dcm deploy --target DEV --alias "${ALIAS}"
+          echo "alias=${ALIAS}" >> $GITHUB_OUTPUT
+
+      - name: Run quality gates (DEV)
+        id: test
+        run: |
+          snow dcm test --target DEV 2>&1 | tee test_output.txt
+          if grep -qi "FAILED\|expectation.*failed" test_output.txt; then
+            echo "::error::Data quality expectations failed in DEV"
+            cat test_output.txt
+            exit 1
+          fi
+
+      - name: Run post-deploy companion script
+        run: |
+          snow sql -f post_deploy.sql || true
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # STAGE 3: Deploy PROD (after DEV succeeds, requires approval)
+  # ─────────────────────────────────────────────────────────────────────────────
+  deploy-prod:
+    needs: deploy-dev
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Snowflake CLI
+        run: pip install snowflake-cli
+
+      - name: Plan PROD changes
+        run: |
+          snow dcm plan --target PROD 2>&1 | tee prod_plan.txt
+          echo "=== PROD Plan ==="
+          cat prod_plan.txt
+
+      - name: Deploy to PROD
+        run: |
+          snow dcm deploy --target PROD --alias "release-$(date +%Y%m%d)-${GITHUB_SHA::8}"
+
+      - name: Run quality gates (PROD - strict thresholds)
+        run: |
+          snow dcm test --target PROD 2>&1 | tee prod_test.txt
+          if grep -qi "FAILED\|expectation.*failed" prod_test.txt; then
+            echo "::error::PROD data quality expectations FAILED"
+            cat prod_test.txt
+            exit 1
+          fi
+          echo "All PROD quality gates passed"

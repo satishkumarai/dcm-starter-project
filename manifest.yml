@@ -1,0 +1,60 @@
+manifest_version: 2
+type: DCM_PROJECT
+default_target: 'DEV'
+
+targets:
+  DEV:
+    account_identifier: TFAZLOK-TN80116
+    project_name: 'ORDERS_DB_DEV.PROJECTS.ORDERS_PROJECT'
+    project_owner: ACCOUNTADMIN
+    templating_config: 'DEV'
+  PROD:
+    account_identifier: TFAZLOK-TN80116
+    project_name: 'ORDERS_DB_PROD.PROJECTS.ORDERS_PROJECT'
+    project_owner: ACCOUNTADMIN
+    templating_config: 'PROD'
+
+templating:
+  defaults:
+    # Database and schema naming
+    db: 'ORDERS_DB_DEV'
+    env_suffix: '_DEV'
+    env: 'DEV'
+    # Compute
+    wh_size: 'XSMALL'
+    # Schema retention policies (days)
+    raw_retention_days: 14
+    analytics_retention_days: 30
+    # Data quality thresholds
+    dq_max_null_pct: 5
+    dq_max_duplicate_emails: 10
+    dq_max_invalid_emails: 5
+  configurations:
+    DEV:
+      # Database naming
+      db: 'ORDERS_DB_DEV'
+      env_suffix: '_DEV'
+      env: 'DEV'
+      # Compute (minimal for development)
+      wh_size: 'XSMALL'
+      # Retention policies (shorter in DEV to save storage)
+      raw_retention_days: 7
+      analytics_retention_days: 14
+      # Data quality thresholds (relaxed for testing)
+      dq_max_null_pct: 5
+      dq_max_duplicate_emails: 10
+      dq_max_invalid_emails: 5
+    PROD:
+      # Database naming
+      db: 'ORDERS_DB_PROD'
+      env_suffix: '_PROD'
+      env: 'PROD'
+      # Compute (larger for production workloads)
+      wh_size: 'SMALL'
+      # Retention policies (longer in PROD for compliance)
+      raw_retention_days: 30
+      analytics_retention_days: 90
+      # Data quality thresholds (zero tolerance in production)
+      dq_max_null_pct: 0
+      dq_max_duplicate_emails: 0
+      dq_max_invalid_emails: 0
